@@ -6,11 +6,13 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-29
+
 ### Fixed
 - Smart-meter data was skipped on contracts the portal wrongly reports as not
   smart (`smartMetering: false`). Those contracts are now checked for recent
   hourly readings, and read as smart meters from then on when they have any.
-  Manual meters keep working as before (#14).
+  Manual meters keep working as before (#14, thanks @sanpadGH).
 
 ## [1.4.0] - 2026-11-27
 
