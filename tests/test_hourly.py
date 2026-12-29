@@ -4,6 +4,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import aiohttp
 import pytest
 
 from custom_components.veolia_water import veolia_client
@@ -13,6 +14,7 @@ from custom_components.veolia_water.parser import parse_hourly_response
 from custom_components.veolia_water.veolia_client import (
     CDNBlockedError,
     PortalHTTPError,
+    SessionExpiredError,
     VeoliaClient,
     VeoliaError,
 )
@@ -373,9 +375,9 @@ def test_without_a_stored_lookup_nothing_is_backfilled():
     assert _lookback(client)["horaria"] == timedelta(days=7)
 
 
-def _parsed(index):
+def _parsed(index, smart=True):
     return (
-        Contract("1", smart_metering=True),
+        Contract("1", smart_metering=smart),
         Reading("1", meter_index_m3=index),
         Invoice("1"),
         [],
@@ -418,3 +420,107 @@ def test_non_smart_meters_fetch_nothing():
     client = _FakeClient()
     *_, hourly = _run(_fetch_smart_meter_data(client, False, backfill=ALL_SERIES))
     assert hourly == [] and client.starts == {}
+
+
+# ----- contracts the portal flags as not smart (issue #14) ------------------
+class _FlaggedClient(_FakeClient):
+    """Logs every telemetry request; hourly ones return `rows`, or all raise `error`."""
+
+    def __init__(self, rows=(), error=None):
+        super().__init__()
+        self.rows = list(rows)
+        self.error = error
+        self.requests = []
+
+    async def fetch_consumos_page(self):
+        self.requests.append("page")
+        return "page"
+
+    async def fetch_caudales(self, *args):
+        self.requests.append("caudales")
+        return {}
+
+    async def fetch_consumos_range(self, p_auth, start, end, *, tipo, keep_partial=True):
+        self.requests.append(tipo)
+        self.starts[tipo] = start
+        if self.error:
+            raise self.error
+        return {"consumos": self.rows if tipo == "horaria" else []}
+
+
+async def _nothing_stored(number, series):
+    return False
+
+
+def test_a_meter_flagged_not_smart_is_read_when_it_has_hourly_readings():
+    client = _FlaggedClient([_row("23 nov 2026", "16:59", "172,420")])
+    snap = _run(_build_snapshot(client, _parsed(150.0, smart=False), _nothing_stored))
+    assert [h.lectura_m3 for h in snap.hourly] == [172.42]
+    assert snap.reading.meter_index_m3 == 172.42
+    assert snap.contract.smart_metering is True  # the device model follows it
+    assert _lookback(client)["horaria"] == timedelta(days=730)
+
+
+def test_a_meter_with_stored_hours_stays_smart_without_a_new_check():
+    """One failed check must not drop its index back to the last billed reading."""
+    async def stored(number, series):
+        return True
+
+    client = _FlaggedClient()
+    snap = _run(_build_snapshot(client, _parsed(150.0, smart=False), stored))
+    assert client.requests == ["page", "caudales", "diaria", "mensual", "horaria"]
+    assert snap.contract.smart_metering is True
+
+
+def _assert_left_alone(client, requests, caplog):
+    snap = _run(_build_snapshot(client, _parsed(150.0, smart=False), _nothing_stored))
+    assert snap.reading.meter_index_m3 == 150.0
+    assert not (snap.hourly or snap.daily or snap.monthly or snap.caudales)
+    assert snap.contract.smart_metering is False
+    assert client.requests == requests
+    assert [r for r in caplog.records if r.levelname != "DEBUG"] == []
+
+
+@pytest.mark.parametrize("rows", [
+    [],
+    [_row("23 nov 2026", "16:59", "0,000", "0,000")],
+    [_row("23 nov 2026", "16:59", None, None)],
+])
+def test_a_manual_meter_without_hourly_readings_is_left_alone(rows, caplog):
+    _assert_left_alone(_FlaggedClient(rows), ["page", "horaria"], caplog)
+
+
+@pytest.mark.parametrize("error", [
+    VeoliaError("bad"),
+    SessionExpiredError("bad"),
+    CDNBlockedError("bad"),
+    PortalHTTPError("buscarConsumosHoraria", 500),
+    ValueError("bad"),
+    aiohttp.ClientError("bad"),
+    asyncio.TimeoutError(),
+])
+def test_a_failed_check_never_costs_a_manual_meter_its_billing_data(error, caplog):
+    _assert_left_alone(_FlaggedClient(error=error), ["page", "horaria"], caplog)
+
+
+def test_an_unreachable_page_never_costs_a_manual_meter_its_billing_data(caplog):
+    class Client(_FlaggedClient):
+        async def fetch_consumos_page(self):
+            await super().fetch_consumos_page()
+            raise asyncio.TimeoutError
+
+    _assert_left_alone(Client(), ["page"], caplog)
+
+
+def test_a_manual_meter_without_a_token_on_the_page_is_left_alone(caplog):
+    client = _FlaggedClient([_row("23 nov 2026", "16:59", "172,420")])
+    client.extract_auth_token = lambda html: None
+    _assert_left_alone(client, ["page"], caplog)
+
+
+@pytest.mark.parametrize("smart", [True, None])
+def test_other_meters_get_no_extra_request(smart):
+    client = _FlaggedClient()
+    snap = _run(_build_snapshot(client, _parsed(150.0, smart=smart), _nothing_stored))
+    assert client.requests == ["page", "caudales", "diaria", "mensual", "horaria"]
+    assert snap.contract.smart_metering is smart

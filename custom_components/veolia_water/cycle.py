@@ -13,6 +13,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+import aiohttp
+
 from .const import (
     BACKFILL_DAYS,
     CONF_CONTRACT_NUMBER,
@@ -129,6 +131,12 @@ async def _build_snapshot(
 ) -> Snapshot:
     """Everything for the contract the session currently shows."""
     contract, reading, invoice, history = parsed
+    if contract.smart_metering is False:
+        # The portal flags some remotely read meters as not smart (#14). Once
+        # one has hours stored, a failed check must not turn it manual again.
+        contract.smart_metering = (
+            stored is not None and await stored(contract.contract_number, "hourly")
+        ) or await _has_hourly_readings(client)
     backfill: set[str] = set()
     if stored is not None and contract.smart_metering is not False:
         backfill = {s for s in SERIES if not await stored(contract.contract_number, s)}
@@ -169,6 +177,26 @@ async def _build_snapshot(
     )
 
 
+async def _has_hourly_readings(client: VeoliaClient) -> bool:
+    """Does the contract shown have recent hourly readings, whatever its flag says?
+
+    Any failure counts as no: a manual meter must not lose its billing data to
+    this check.
+    """
+    today = datetime.now(timezone.utc).date()
+    try:
+        p_auth = client.extract_auth_token(await client.fetch_consumos_page())
+        if not p_auth:
+            return False
+        payload = await client.fetch_consumos_range(
+            p_auth, today - timedelta(days=HOURLY_REFRESH_DAYS), today, tipo="horaria",
+        )
+        return any(h.lectura_m3 for h in parse_hourly_response(payload))
+    except (VeoliaError, ValueError, aiohttp.ClientError, TimeoutError) as e:
+        _LOGGER.debug("Hourly readings check failed: %r", e)
+        return False
+
+
 async def _fetch_smart_meter_data(
     client: VeoliaClient, is_smart: Optional[bool], *, backfill: Collection[str] = (),
 ):
@@ -177,7 +205,7 @@ async def _fetch_smart_meter_data(
     monthly: list = []
     hourly: list = []
     flow = FlowSummary()
-    # Only skip when the portal said "not a smart meter". If it didn't say
+    # Only skip when `_build_snapshot` settled on "not smart". If the portal didn't say
     # (no `contrato` block), probe anyway: the endpoints degrade quietly.
     if is_smart is False:
         return caudales, daily, monthly, flow, hourly
