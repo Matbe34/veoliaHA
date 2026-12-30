@@ -6,6 +6,12 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+- When a poll got no smart-meter data, the meter index sensor dropped back to
+  the last billed reading, and Home Assistant could take that for a new meter
+  and add the whole index to its statistics. The index and its date are now
+  unknown until the next good poll, unless the billed reading is the newer one.
+
 ## [1.4.1] - 2026-12-29
 
 ### Fixed

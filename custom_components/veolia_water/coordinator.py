@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from typing import Optional
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import get_last_statistics
@@ -67,7 +68,7 @@ class VeoliaCoordinator(DataUpdateCoordinator[dict[str, Snapshot]]):
                 base_url=self._base_url, profile=self._profile,
                 contract=self.contracts[0] if self.contracts else None,
             ) as client:
-                result = await run_cycle(client, self.contracts, self._is_stored)
+                result = await run_cycle(client, self.contracts, self._last_stored)
         except LoginError as e:
             raise UpdateFailed(f"login: {e}") from e
         except CDNBlockedError as e:
@@ -92,17 +93,21 @@ class VeoliaCoordinator(DataUpdateCoordinator[dict[str, Snapshot]]):
 
         return result.snapshots
 
-    async def _is_stored(self, contract_number: str, series: str) -> bool:
-        """Does the recorder already hold this series? Then skip its two-year backfill."""
+    async def _last_stored(self, contract_number: str, series: str) -> Optional[date]:
+        """The day of the newest point the recorder holds of this series, if any."""
         statistic_id = _consumption_id(series, contract_number)
         try:
             last = await get_instance(self.hass).async_add_executor_job(
                 get_last_statistics, self.hass, 1, statistic_id, False, {"state"}
             )
-        except Exception:  # noqa: BLE001 - unsure counts as stored: no needless backfill
+        except Exception:  # noqa: BLE001 - unsure counts as stored long ago: no
+            # needless backfill, and no reason to distrust the billed reading.
             _LOGGER.exception("Could not check stored statistics for %s", statistic_id)
-            return True
-        return bool(last.get(statistic_id))
+            return date.min
+        points = last.get(statistic_id)
+        if not points:
+            return None
+        return datetime.fromtimestamp(points[0]["start"], timezone.utc).date()
 
     def _import_statistics(self, snap: Snapshot) -> None:
         """Push the fetched history into HA's recorder — every cycle, not once.
@@ -157,7 +162,7 @@ class VeoliaCoordinator(DataUpdateCoordinator[dict[str, Snapshot]]):
 
 
 def _consumption_id(series: str, contract_number: str) -> str:
-    """Statistic id of a consumption series; `_is_stored` checks the same ids."""
+    """Statistic id of a consumption series; `_last_stored` checks the same ids."""
     return f"{STATS_SOURCE}:{series}_consumption_{_slug(contract_number)}"
 
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -49,8 +49,9 @@ _TZ = ZoneInfo(PORTAL_TIMEZONE)
 
 # The history series that get a full backfill when the recorder has none of them.
 SERIES = ("hourly", "daily", "monthly")
-# `stored(contract_number, series)`: does the recorder already hold that series?
-StoredLookup = Callable[[str, str], Awaitable[bool]]
+# `stored(contract_number, series)`: the day of the newest point the recorder holds
+# of that series, or None if it holds none.
+StoredLookup = Callable[[str, str], Awaitable[Optional[date]]]
 
 
 class ContractMismatchError(VeoliaError):
@@ -135,11 +136,13 @@ async def _build_snapshot(
         # The portal flags some remotely read meters as not smart (#14). Once
         # one has hours stored, a failed check must not turn it manual again.
         contract.smart_metering = (
-            stored is not None and await stored(contract.contract_number, "hourly")
+            stored is not None
+            and await stored(contract.contract_number, "hourly") is not None
         ) or await _has_hourly_readings(client)
-    backfill: set[str] = set()
+    last_stored: dict[str, Optional[date]] = {}
     if stored is not None and contract.smart_metering is not False:
-        backfill = {s for s in SERIES if not await stored(contract.contract_number, s)}
+        last_stored = {s: await stored(contract.contract_number, s) for s in SERIES}
+    backfill = {s for s, day in last_stored.items() if day is None}
     caudales, daily, monthly, flow, hourly = await _fetch_smart_meter_data(
         client, contract.smart_metering, backfill=backfill
     )
@@ -152,7 +155,18 @@ async def _build_snapshot(
 
     # The sensors describe the recent window only, however much history came back.
     cutoff = datetime.now(timezone.utc).date() - timedelta(days=DAILY_REFRESH_DAYS)
-    apply_daily_derivations(reading, [d for d in daily if d.fecha >= cutoff])
+    recent = [d for d in daily if d.fecha >= cutoff]
+
+    # Without daily rows, the index is still the billed one. If the recorder holds
+    # newer telemetry, that would run the index backwards, which Home Assistant takes
+    # for a new meter, adding the whole index to its statistics again. Leave it to the
+    # hourly series, or unknown, which statistics ignore. Hours with no reading, or 0,
+    # prove nothing: they leave the billed one alone.
+    if not recent and (not hourly or hourly[-1].lectura_m3):
+        newest = max(last_stored.get(s) or date.min for s in ("hourly", "daily"))
+        if newest > (reading.last_reading_date or date.min):
+            reading.meter_index_m3 = reading.last_reading_date = None
+    apply_daily_derivations(reading, recent)
 
     # After the daily derivations, which would overwrite it with the reading
     # at the start of the day: the hourly series is the freshest source.

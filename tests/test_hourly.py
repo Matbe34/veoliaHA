@@ -352,7 +352,7 @@ def test_the_cycle_asks_which_series_are_stored_for_the_contract_shown():
 
     async def stored(number, series):
         asked.append((number, series))
-        return series != "daily"
+        return None if series == "daily" else date(2026, 11, 23)
 
     client = _FakeClient()
     _run(_build_snapshot(client, _parsed(None), stored))
@@ -375,10 +375,10 @@ def test_without_a_stored_lookup_nothing_is_backfilled():
     assert _lookback(client)["horaria"] == timedelta(days=7)
 
 
-def _parsed(index, smart=True):
+def _parsed(index, smart=True, read_on=None):
     return (
         Contract("1", smart_metering=smart),
-        Reading("1", meter_index_m3=index),
+        Reading("1", meter_index_m3=index, last_reading_date=read_on),
         Invoice("1"),
         [],
     )
@@ -449,7 +449,7 @@ class _FlaggedClient(_FakeClient):
 
 
 async def _nothing_stored(number, series):
-    return False
+    return None
 
 
 def test_a_meter_flagged_not_smart_is_read_when_it_has_hourly_readings():
@@ -464,7 +464,7 @@ def test_a_meter_flagged_not_smart_is_read_when_it_has_hourly_readings():
 def test_a_meter_with_stored_hours_stays_smart_without_a_new_check():
     """One failed check must not drop its index back to the last billed reading."""
     async def stored(number, series):
-        return True
+        return date(2026, 11, 23)
 
     client = _FlaggedClient()
     snap = _run(_build_snapshot(client, _parsed(150.0, smart=False), stored))
@@ -524,3 +524,119 @@ def test_other_meters_get_no_extra_request(smart):
     snap = _run(_build_snapshot(client, _parsed(150.0, smart=smart), _nothing_stored))
     assert client.requests == ["page", "caudales", "diaria", "mensual", "horaria"]
     assert snap.contract.smart_metering is smart
+
+
+# ----- a poll that loses its telemetry --------------------------------------
+TODAY = datetime.now(timezone.utc).date()
+BILLED_ON = TODAY - timedelta(days=60)
+YESTERDAY = TODAY - timedelta(days=1)
+
+
+class _LossyClient(_FakeClient):
+    """Serves each series the rows given for it, or raises the error given for it."""
+
+    def __init__(self, *, page="page", daily=(), hourly=()):
+        super().__init__()
+        self.page = page
+        self.answers = {"diaria": daily, "horaria": hourly}
+
+    async def fetch_consumos_page(self):
+        if isinstance(self.page, Exception):
+            raise self.page
+        return self.page
+
+    @staticmethod
+    def extract_auth_token(html):
+        return html and "token"
+
+    async def fetch_consumos_range(self, p_auth, start, end, *, tipo, **_):
+        answer = self.answers.get(tipo, ())
+        if isinstance(answer, Exception):
+            raise answer
+        return {"consumos": list(answer)}
+
+
+def _day_row(day, lectura, hour="00:00"):
+    return _row(day.strftime("%d/%m/%Y"), hour, lectura)
+
+
+def _stored_until(hourly=None, daily=None):
+    async def stored(number, series):
+        return {"hourly": hourly, "daily": daily}.get(series)
+
+    return stored
+
+
+def _index_after(client, stored, smart=True):
+    snap = _run(_build_snapshot(client, _parsed(150.0, smart, BILLED_ON), stored))
+    return snap.reading.meter_index_m3, snap.reading.last_reading_date
+
+
+ERROR = VeoliaError("bad")
+BILLED = (150.0, BILLED_ON)
+UNKNOWN = (None, None)
+
+
+@pytest.mark.parametrize("smart", [True, False, None])
+@pytest.mark.parametrize("client", [
+    _LossyClient(page=SessionExpiredError("bad")),
+    _LossyClient(page=ERROR),
+    _LossyClient(page=""),  # no p_auth on it
+    _LossyClient(daily=ERROR, hourly=ValueError("bad")),
+    _LossyClient(daily=ERROR),
+    _LossyClient(hourly=ERROR),
+    _LossyClient(),  # the portal answers, with no rows
+])
+def test_the_index_never_drops_back_to_the_billed_reading(client, smart):
+    """Home Assistant would take the drop for a new meter and add the whole index again."""
+    stored = _stored_until(hourly=YESTERDAY, daily=YESTERDAY)
+    assert _index_after(client, stored, smart) == UNKNOWN
+
+
+@pytest.mark.parametrize("smart", [True, None])
+@pytest.mark.parametrize("series", ["hourly", "daily"])
+def test_a_contract_with_only_one_series_stored_does_not_drop_back_either(series, smart):
+    stored = _stored_until(**{series: YESTERDAY})
+    assert _index_after(_LossyClient(page=ERROR), stored, smart) == UNKNOWN
+
+
+def test_daily_rows_too_old_for_the_sensors_do_not_bring_the_billed_reading_back():
+    client = _LossyClient(daily=[_day_row(TODAY - timedelta(days=200), "120,000")], hourly=ERROR)
+    assert _index_after(client, _stored_until(hourly=YESTERDAY)) == UNKNOWN
+
+
+@pytest.mark.parametrize("smart", [True, None])
+@pytest.mark.parametrize("client", [_LossyClient(page=ERROR), _LossyClient()])
+def test_without_stored_telemetry_the_billed_reading_stays(client, smart):
+    """No telemetry at all, or a first poll that failed to get it."""
+    assert _index_after(client, _stored_until(), smart) == BILLED
+
+
+@pytest.mark.parametrize("last", [
+    BILLED_ON - timedelta(days=30),  # telemetry ended: the bills carry on alone
+    date.min,  # the recorder couldn't say
+])
+@pytest.mark.parametrize("client", [_LossyClient(page=ERROR), _LossyClient()])
+def test_a_billed_reading_newer_than_the_stored_telemetry_stays(client, last):
+    assert _index_after(client, _stored_until(hourly=last, daily=last)) == BILLED
+
+
+def test_a_manual_meter_keeps_its_billed_reading_whatever_daily_history_it_has():
+    stored = _stored_until(daily=YESTERDAY)
+    assert _index_after(_LossyClient(page=ERROR), stored, smart=False) == BILLED
+
+
+@pytest.mark.parametrize("daily,hourly,expected", [
+    ([_day_row(YESTERDAY, "172,336")], ERROR, (172.336, YESTERDAY)),
+    (ERROR, [_day_row(YESTERDAY, "172,420", "16:59")], (172.42, YESTERDAY)),
+    # A replaced meter starts again near zero, below what was last billed.
+    ([_day_row(YESTERDAY, "0,100")], [_day_row(YESTERDAY, "0,350", "16:59")], (0.35, YESTERDAY)),
+    ([_day_row(YESTERDAY, "0,100")], ERROR, (0.1, YESTERDAY)),
+    (ERROR, [_day_row(YESTERDAY, "0,350", "16:59")], (0.35, YESTERDAY)),
+    # Hours without a reading say nothing about the meter.
+    ((), [_day_row(YESTERDAY, "0,000", "16:59")], BILLED),
+    ((), [_day_row(YESTERDAY, None, "16:59")], BILLED),
+])
+def test_one_series_is_enough_to_set_the_index(daily, hourly, expected):
+    stored = _stored_until(hourly=YESTERDAY, daily=YESTERDAY)
+    assert _index_after(_LossyClient(daily=daily, hourly=hourly), stored) == expected
